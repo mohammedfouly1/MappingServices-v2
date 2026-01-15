@@ -1,22 +1,21 @@
 # optimization_utils.py
 from typing import Dict
-from config import Config
+from core.config import Config
+from core.logger import get_logger
 
-def create_compact_item(code: str, name: str, group_type: str = "first") -> Dict:
+logger = get_logger(__name__)
+
+def create_compact_item(code: str, name: str) -> Dict:
     """Create compact JSON item to minimize tokens"""
+    # Removed debug log - creates excessive log bloat (logged for every item created)
     if Config.abbreviate_keys:
-        if group_type == "first":
-            return {"c": code, "n": name}  # c=code, n=name
-        else:
-            return {"c": code, "n": name}
+        return {"c": code, "n": name}  # c=code, n=name
     else:
-        if group_type == "first":
-            return {"code": code, "name": name}
-        else:
-            return {"code": code, "name": name}
+        return {"code": code, "name": name}
 
 def expand_compact_result(item: Dict, group_type: str = "first") -> Dict:
     """Expand compact result back to full format"""
+    # Removed debug log - creates excessive log bloat (logged 100+ times per batch)
     if Config.abbreviate_keys:
         if group_type == "mapping":
             return {

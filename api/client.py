@@ -2,20 +2,54 @@
 import json
 import time
 from typing import Any, Dict, List, Optional
-from openai import OpenAI
+from openai import OpenAI, AuthenticationError, RateLimitError, APIConnectionError, APITimeoutError, BadRequestError
 from colorama import Fore
 import traceback
+import sys
 
-from config import Config
-from optimization_utils import create_compact_item, expand_compact_result
+from core.config import Config
+from services.optimization_utils import create_compact_item, expand_compact_result
+from core.logger import get_logger, log_api_call, log_exception
+from api.utils import retry_with_backoff
+
+logger = get_logger(__name__)
 
 
-def get_api_client():
+def safe_print(*args, **kwargs):
+    """
+    Safe print function that catches NoSessionContext errors.
+
+    When running in async ThreadPoolExecutor, Streamlit's print() redirection
+    fails with NoSessionContext. This wrapper catches that error and falls back
+    to logging.
+    """
+    try:
+        # Use builtins.print to avoid recursion
+        import builtins
+        builtins.print(*args, **kwargs)
+    except Exception as e:
+        # If print fails (e.g., NoSessionContext in async threads), use logger
+        if 'NoSessionContext' in str(type(e).__name__):
+            # Extract message from args
+            message = ' '.join(str(arg) for arg in args)
+            # Clean ANSI color codes for logger
+            import re
+            clean_message = re.sub(r'\x1b\[[0-9;]+m', '', message)
+            logger.debug(f"[print suppressed in async context] {clean_message}")
+        else:
+            # Re-raise if it's a different error
+            raise
+
+
+def get_api_client() -> tuple[Optional[OpenAI], Optional[str], str]:
     """
     Initialize and return the appropriate API client based on provider.
 
     Returns:
         tuple: (client, api_key, provider_name)
+            - client: OpenAI client instance or None
+            - api_key: API key string or None
+            - provider_name: Provider name string ("OpenAI" or "OpenRouter")
     """
     if Config.provider == "OpenRouter":
         if not Config.openrouter_api_key:
@@ -58,27 +92,21 @@ def PerformMapping(first_group: List[Dict],
         Dictionary with mapping results or None if error
     """
 
-    print(f"\n{Fore.MAGENTA}{'='*60}")
-    print(f"{Fore.MAGENTA}Starting Mapping Process (Optimized)")
-    print(f"{Fore.MAGENTA}Using User-Defined Parameters:")
-    print(f"{Fore.WHITE}  • Provider: {Config.provider}")
-    print(f"{Fore.WHITE}  • Model: {Config.model}")
-    print(f"{Fore.WHITE}  • Temperature: {Config.temperature}")
-    print(f"{Fore.WHITE}  • Top P: {Config.top_p}")
-    print(f"{Fore.WHITE}  • Max Tokens: {Config.max_tokens}")
-    print(f"{Fore.WHITE}  • Threshold: {Config.threshold}")
-    print(f"{Fore.MAGENTA}{'='*60}\n")
+    safe_print(f"\n{Fore.MAGENTA}{'='*60}")
+    logger.info(f"Starting Mapping Process (Optimized)")
+    Config.log_configuration()
+    safe_print(f"{Fore.MAGENTA}{'='*60}\n")
 
     # Get API client based on provider
     client, api_key, provider_name = get_api_client()
 
     if not api_key:
-        print(f"{Fore.RED}✗ Error: {provider_name} API key not found")
-        print(f"{Fore.WHITE}Please set your {provider_name} API key")
+        logger.error(f"[X] Error: {provider_name} API key not found")
+        logger.debug(f"Please set your {provider_name} API key")
         return None
 
     try:
-        print(f"{Fore.GREEN}✓ {provider_name} client initialized")
+        logger.info(f"[+] {provider_name} client initialized")
         
         # Prepare optimized prompt based on format
         if use_compact:
@@ -111,19 +139,14 @@ SECOND_GROUP:
 Return JSON object with 'mappings' array containing all mappings. Use threshold: {Config.threshold}"""
         
         if verbose:
-            print(f"\n{Fore.CYAN}Optimized Prompt Preview (first 500 chars):")
-            print(f"{Fore.WHITE}{optimized_prompt[:500]}...")
-            print(f"\n{Fore.WHITE}Optimized prompt length: {len(optimized_prompt)} characters")
-            print(f"{Fore.WHITE}Estimated tokens: ~{len(optimized_prompt)//4}")
+            safe_print(f"\n{Fore.CYAN}Optimized Prompt Preview (first 500 chars):")
+            logger.debug(f"{optimized_prompt[:500]}...")
+            safe_print(f"\n{Fore.WHITE}Optimized prompt length: {len(optimized_prompt)} characters")
+            logger.debug(f"Estimated tokens: ~{len(optimized_prompt)//4}")
         
         # Prepare API call
-        print(f"\n{Fore.YELLOW}Calling {provider_name} API...")
-        print(f"{Fore.WHITE}Provider: {provider_name}")
-        print(f"{Fore.WHITE}Model: {Config.model}")
-        print(f"{Fore.WHITE}Max Tokens: {Config.max_tokens}")
-        print(f"{Fore.WHITE}Temperature: {Config.temperature}")
-        print(f"{Fore.WHITE}Top P: {Config.top_p}")
-        print(f"{Fore.WHITE}Optimization: {'COMPACT MODE' if use_compact else 'STANDARD MODE'}")
+        safe_print(f"\n{Fore.YELLOW}Calling {provider_name} API...")
+        logger.debug(f"API call: {provider_name} | Model: {Config.model} | Optimization: {'COMPACT' if use_compact else 'STANDARD'}")
 
         start_time = time.time()
 
@@ -178,36 +201,52 @@ Return JSON object with 'mappings' array containing all mappings. Use threshold:
             )
         except Exception as e:
             # Fallback without response_format (some models don't support it)
-            print(f"{Fore.YELLOW}Note: JSON format enforcement not supported, using text mode")
+            logger.warning(f"Note: JSON format enforcement not supported, using text mode")
             response = client.chat.completions.create(**api_params)
         
         elapsed_time = time.time() - start_time
 
-        print(f"{Fore.GREEN}✓ API call completed in {elapsed_time:.2f} seconds")
-        print(f"{Fore.WHITE}  • Model used: {Config.model}")
-        print(f"{Fore.WHITE}  • Temperature used: {Config.temperature}")
-        print(f"{Fore.WHITE}  • Top P used: {Config.top_p}")
+        # Log successful API call
+        log_api_call(
+            logger,
+            provider=Config.provider,
+            model=Config.model,
+            tokens={
+                'input': response.usage.prompt_tokens,
+                'output': response.usage.completion_tokens,
+                'total': response.usage.total_tokens
+            },
+            latency=elapsed_time,
+            success=True
+        )
+
+        logger.info(f"[+] API call completed in {elapsed_time:.2f} seconds")
+        logger.debug(f"  - Model used: {Config.model}")
+        logger.debug(f"  - Temperature used: {Config.temperature}")
+        logger.debug(f"  - Top P used: {Config.top_p}")
 
         # Check for truncation
         finish_reason = response.choices[0].finish_reason
         if finish_reason == "length":
-            print(f"{Fore.YELLOW}⚠ Response was truncated (max_tokens reached)")
+            logger.warning(f"[!] Response was truncated (max_tokens reached)")
 
         # Extract response
         response_text = response.choices[0].message.content
         
         if verbose:
-            print(f"\n{Fore.CYAN}Response preview (first 500 chars):")
-            print(f"{Fore.WHITE}{response_text[:500]}...")
+            safe_print(f"\n{Fore.CYAN}Response preview (first 500 chars):")
+            logger.debug(f"{response_text[:500]}...")
         
         # Parse JSON response
         mapping_results = parse_optimized_response(response_text, use_compact, verbose)
         
         if mapping_results is None:
             return None
-        
-        print(f"{Fore.GREEN}✓ Successfully parsed {len(mapping_results)} mappings")
-        
+
+        logger.info(f"[+] Successfully parsed {len(mapping_results)} mappings")
+        # Also print to stdout for Streamlit console capture
+        safe_print(f"{Fore.GREEN}[+] Successfully parsed {len(mapping_results)} mappings")
+
         # If using compact format, expand results
         if use_compact:
             expanded_results = []
@@ -233,13 +272,13 @@ Return JSON object with 'mappings' array containing all mappings. Use threshold:
         }
             
     except Exception as e:
-        print(f"{Fore.RED}✗ Error during API call: {str(e)}")
-        print(f"{Fore.WHITE}  • Model attempted: {Config.model}")
-        print(f"{Fore.WHITE}  • Temperature: {Config.temperature}")
-        print(f"{Fore.WHITE}  • Top P: {Config.top_p}")
+        logger.error(f"[X] Error during API call: {str(e)}")
+        logger.debug(f"  - Model attempted: {Config.model}")
+        logger.debug(f"  - Temperature: {Config.temperature}")
+        logger.debug(f"  - Top P: {Config.top_p}")
         if verbose:
-            print(f"{Fore.YELLOW}Traceback:")
-            print(traceback.format_exc())
+            logger.warning(f"Traceback:")
+            safe_print(traceback.format_exc())
         return None
 
 
@@ -257,7 +296,7 @@ def parse_optimized_response(response_text: str, is_compact: bool, verbose: bool
     if code_block_match:
         cleaned_text = code_block_match.group(1).strip()
         if verbose:
-            print(f"{Fore.CYAN}Extracted content from markdown code block")
+            logger.debug(f"Extracted content from markdown code block")
 
     # Step 2: Try direct JSON parsing
     try:
@@ -266,13 +305,14 @@ def parse_optimized_response(response_text: str, is_compact: bool, verbose: bool
         # Extract mappings
         if isinstance(parsed_json, dict) and "mappings" in parsed_json:
             mapping_results = parsed_json["mappings"]
-            print(f"{Fore.GREEN}✓ Found mappings in JSON object")
+            logger.info(f"[+] Found mappings in JSON object")
+            safe_print(f"{Fore.GREEN}[+] Found mappings in JSON object")
         elif isinstance(parsed_json, list):
             mapping_results = parsed_json
-            print(f"{Fore.GREEN}✓ Response is a direct JSON array")
+            logger.info(f"[+] Response is a direct JSON array")
 
     except json.JSONDecodeError as e:
-        print(f"{Fore.YELLOW}JSON parse error, attempting extraction...")
+        logger.warning(f"JSON parse error, attempting extraction...")
 
         # Step 3: Try to find JSON object with balanced braces
         # Find the start of a JSON object containing "mappings"
@@ -302,7 +342,7 @@ def parse_optimized_response(response_text: str, is_compact: bool, verbose: bool
                         json_str = cleaned_text[start_idx:end_idx]
                         parsed_obj = json.loads(json_str)
                         mapping_results = parsed_obj.get("mappings", [])
-                        print(f"{Fore.GREEN}✓ Extracted mappings using bracket matching")
+                        logger.info(f"[+] Extracted mappings using bracket matching")
                     except json.JSONDecodeError:
                         pass
 
@@ -328,17 +368,17 @@ def parse_optimized_response(response_text: str, is_compact: bool, verbose: bool
                     try:
                         balanced_array = array_str[:end_idx]
                         mapping_results = json.loads(balanced_array)
-                        print(f"{Fore.GREEN}✓ Extracted mappings array directly")
+                        logger.info(f"[+] Extracted mappings array directly")
                     except json.JSONDecodeError:
                         pass
 
     # Step 5: If still no results, try to repair truncated JSON
     if mapping_results is None:
-        print(f"{Fore.YELLOW}Attempting to repair truncated JSON...")
+        logger.warning(f"Attempting to repair truncated JSON...")
 
         # Show end of response to diagnose truncation
-        print(f"{Fore.CYAN}Response ending (last 300 chars):")
-        print(f"{Fore.WHITE}...{cleaned_text[-300:]}")
+        logger.debug(f"Response ending (last 300 chars):")
+        logger.debug(f"...{cleaned_text[-300:]}")
 
         # Try to repair by closing unclosed brackets
         repaired_text = cleaned_text
@@ -348,7 +388,7 @@ def parse_optimized_response(response_text: str, is_compact: bool, verbose: bool
         open_brackets = repaired_text.count('[') - repaired_text.count(']')
 
         if open_braces > 0 or open_brackets > 0:
-            print(f"{Fore.YELLOW}Found unclosed: {open_braces} braces, {open_brackets} brackets")
+            logger.warning(f"Found unclosed: {open_braces} braces, {open_brackets} brackets")
 
             # Find the last complete mapping object
             # Look for the last complete object pattern
@@ -372,10 +412,10 @@ def parse_optimized_response(response_text: str, is_compact: bool, verbose: bool
                     parsed_json = json.loads(repaired_text)
                     if isinstance(parsed_json, dict) and "mappings" in parsed_json:
                         mapping_results = parsed_json["mappings"]
-                        print(f"{Fore.GREEN}✓ Repaired truncated JSON, recovered {len(mapping_results)} mappings")
+                        logger.info(f"[+] Repaired truncated JSON, recovered {len(mapping_results)} mappings")
                     elif isinstance(parsed_json, list):
                         mapping_results = parsed_json
-                        print(f"{Fore.GREEN}✓ Repaired truncated array, recovered {len(mapping_results)} mappings")
+                        logger.info(f"[+] Repaired truncated array, recovered {len(mapping_results)} mappings")
                 except json.JSONDecodeError:
                     # Try simpler repair: just close brackets at the end
                     simple_repair = cleaned_text.rstrip()
@@ -388,15 +428,15 @@ def parse_optimized_response(response_text: str, is_compact: bool, verbose: bool
                         parsed_json = json.loads(simple_repair)
                         if isinstance(parsed_json, dict) and "mappings" in parsed_json:
                             mapping_results = parsed_json["mappings"]
-                            print(f"{Fore.GREEN}✓ Simple repair succeeded, recovered {len(mapping_results)} mappings")
+                            logger.info(f"[+] Simple repair succeeded, recovered {len(mapping_results)} mappings")
                     except json.JSONDecodeError:
                         pass
 
     if mapping_results is None:
-        print(f"{Fore.RED}✗ Could not parse mapping results")
+        logger.error(f"[X] Could not parse mapping results")
         if verbose:
-            print(f"\n{Fore.YELLOW}Response (first 1000 chars):")
-            print(f"{Fore.WHITE}{response_text[:1000]}")
+            safe_print(f"\n{Fore.YELLOW}Response (first 1000 chars):")
+            logger.debug(f"{response_text[:1000]}")
         return None
 
     return mapping_results
